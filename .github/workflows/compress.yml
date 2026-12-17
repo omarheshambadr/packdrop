@@ -1,0 +1,325 @@
+name: Max Compress -> Release / R2
+
+on:
+  workflow_dispatch:
+    inputs:
+      sources:
+        description: "لينك/لينكات، واحد في كل سطر (ملف، مجلد listing، أو ريبو GitHub)"
+        required: true
+        type: string
+      format:
+        description: "صيغة الضغط"
+        required: true
+        default: xz
+        type: choice
+        options:
+          - xz
+          - 7z
+          - zstd
+          - zip
+          - gz
+          - bz2
+      upload_target:
+        description: "مكان الرفع: releases (2GiB/ملف) | r2 (لا تقسيم) | both"
+        required: true
+        default: releases
+        type: choice
+        options:
+          - releases
+          - r2
+          - both
+      archive_name:
+        description: "اسم الأرشيف الناتج (اختياري)"
+        required: false
+        type: string
+      release_tag:
+        description: "تاج الريليز (اختياري - افتراضياً تلقائي)"
+        required: false
+        type: string
+      split_mb:
+        description: "أقصى حجم للملف قبل التقسيم بـ MiB (لازم يقل عن 2048)"
+        required: false
+        default: "1900"
+        type: string
+      r2_prefix:
+        description: "مجلد الوجهة داخل R2 (اختياري)"
+        required: false
+        default: "compressed"
+        type: string
+      crawl_depth:
+        description: "عمق الزحف داخل مجلد الـ listing"
+        required: false
+        default: "1"
+        type: string
+      threads:
+        description: "خيوط xz: 1 = أعلى ضغط، 0 = أسرع (ضغط أقل شوية)"
+        required: false
+        default: "1"
+        type: string
+      extract_archives:
+        description: "فك الأرشيفات النزّلة قبل إعادة ضغطها (لأقصى ضغط)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: compress-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      urls: ${{ steps.release.outputs.urls }}
+      release_url: ${{ steps.release.outputs.release_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install compression tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xz-utils p7zip-full zstd zip unzip jq coreutils
+
+      - name: Prepare inputs
+        env:
+          SOURCES: ${{ inputs.sources }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/payload" "$RUNNER_TEMP/out"
+          printf '%s\n' "$SOURCES" > "$RUNNER_TEMP/sources.txt"
+          echo "Sources:"
+          sed 's/^/  - /' "$RUNNER_TEMP/sources.txt"
+
+      - name: Fetch source(s)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CRAWL_DEPTH: ${{ inputs.crawl_depth }}
+        run: |
+          python3 scripts/fetch_sources.py \
+            --sources-file "$RUNNER_TEMP/sources.txt" \
+            --payload "$RUNNER_TEMP/payload" \
+            --token "$GH_TOKEN" \
+            --max-depth "$CRAWL_DEPTH"
+
+      - name: Optionally extract archives
+        if: ${{ inputs.extract_archives }}
+        run: python3 scripts/extract_archives.py "$RUNNER_TEMP/payload"
+
+      - name: Compress (maximum ratio)
+        env:
+          FORMAT: ${{ inputs.format }}
+          ARCHIVE_NAME: ${{ inputs.archive_name }}
+          THREADS_IN: ${{ inputs.threads }}
+        run: |
+          set -euo pipefail
+          NAME="${ARCHIVE_NAME:-compressed-$(date -u +%Y%m%d-%H%M%S)}"
+          NAME=$(printf '%s' "$NAME" | tr -cs 'A-Za-z0-9._-' '-')
+          bash scripts/compress.sh "$RUNNER_TEMP/payload" "$RUNNER_TEMP/out" "$FORMAT" "$NAME" "$THREADS_IN" "$RUNNER_TEMP/stats.env"
+          cat "$RUNNER_TEMP/stats.env" >> "$GITHUB_ENV"
+
+      - name: Prepare assets (split only for Releases)
+        env:
+          SPLIT_MB: ${{ inputs.split_mb }}
+          TARGET: ${{ inputs.upload_target }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          R2DIR="$RUNNER_TEMP/r2_out"
+
+          # Manifest + checksum of the ORIGINAL unsplit archives.
+          find "$OUT" -maxdepth 1 -type f ! -name '.*' -printf '%f\n' | sort > "$RUNNER_TEMP/archives.txt"
+          ( cd "$OUT" && while read -r n; do sha256sum "$n"; done < "$RUNNER_TEMP/archives.txt" ) > "$OUT/ORIGINAL_SHA256.txt"
+
+          # Keep an unsplit copy for R2 when uploading to both targets.
+          if [ "$TARGET" = "both" ]; then
+            mkdir -p "$R2DIR"
+            while read -r n; do cp "$OUT/$n" "$R2DIR/$n"; done < "$RUNNER_TEMP/archives.txt"
+          fi
+
+          LIMIT=$(( ${SPLIT_MB%.*} * 1024 * 1024 ))
+          if [ "$LIMIT" -lt 1 ] || [ "$LIMIT" -gt 2000 ]; then LIMIT=1990; fi
+          SPLIT_ANY=0
+          # R2 supports ~5 TiB objects -> never split when target is r2 only.
+          if [ "$TARGET" != "r2" ]; then
+            for f in "$OUT"/*; do
+              [ -f "$f" ] || continue
+              sz=$(stat -c%s "$f")
+              if [ "$sz" -gt "$LIMIT" ]; then
+                split -b "$LIMIT" -d -a 3 "$f" "$f.part."
+                rm -f "$f"
+                SPLIT_ANY=1
+              fi
+            done
+          fi
+          echo "SPLIT_ANY=$SPLIT_ANY" >> "$GITHUB_ENV"
+
+          cp scripts/restore.sh "$OUT/restore.sh"
+          chmod +x "$OUT/restore.sh"
+          cd "$OUT"
+          {
+            echo "# استعادة الملفات"
+            echo
+            echo "الطريقة الأسهل: نزّل كل الملفات في نفس المجلد ثم شغّل:"
+            echo
+            echo '```bash'
+            echo 'bash restore.sh'
+            echo '```'
+            echo
+            echo "السكربت بيجمع الأجزاء (لو موجودة)، يتحقق من SHA256، ثم يفك الضغط تلقائياً."
+            echo
+            echo "## أوامر يدوية"
+            if [ "$SPLIT_ANY" -eq 1 ]; then
+              echo "1. اجمع الأجزاء:"
+              while read -r n; do echo "   \`cat ${n}.part.* > ${n}\`"; done < "$RUNNER_TEMP/archives.txt"
+              echo "2. تحقق: \`sha256sum -c ORIGINAL_SHA256.txt\`"
+              echo "3. فك الضغط:"
+            else
+              echo "1. تحقق: \`sha256sum -c ORIGINAL_SHA256.txt\`"
+              echo "2. فك الضغط:"
+            fi
+            while read -r n; do
+              case "$n" in
+                *.tar.xz)  echo "   \`tar -xJf ${n}\`" ;;
+                *.tar.zst) echo "   \`tar --zstd -xf ${n}\`" ;;
+                *.tar.gz)  echo "   \`tar -xzf ${n}\`" ;;
+                *.tar.bz2) echo "   \`tar -xjf ${n}\`" ;;
+                *.7z)      echo "   \`7z x ${n}\`" ;;
+                *.zip)     echo "   \`unzip ${n}\`" ;;
+              esac
+            done < "$RUNNER_TEMP/archives.txt"
+          } > RESTORE.md
+          sha256sum * > SHA256SUMS.txt
+          ls -lh "$OUT"
+
+      - name: Upload to Cloudflare R2 (no split needed)
+        id: r2
+        if: ${{ inputs.upload_target != 'releases' }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
+          R2_PREFIX_IN: ${{ inputs.r2_prefix }}
+        run: |
+          set -euo pipefail
+          : "${R2_ACCOUNT_ID:?missing secret R2_ACCOUNT_ID}"
+          : "${R2_ACCESS_KEY_ID:?missing secret R2_ACCESS_KEY_ID}"
+          : "${R2_SECRET_ACCESS_KEY:?missing secret R2_SECRET_ACCESS_KEY}"
+          : "${R2_BUCKET:?missing secret R2_BUCKET}"
+          : "${R2_PUBLIC_BASE_URL:?missing secret R2_PUBLIC_BASE_URL (public bucket URL)}"
+
+          sudo apt-get install -y -qq rclone
+          mkdir -p "$HOME/.config/rclone"
+          cat > "$HOME/.config/rclone/rclone.conf" <<EOF
+          [R2]
+          type = s3
+          provider = Cloudflare
+          access_key_id = $R2_ACCESS_KEY_ID
+          secret_access_key = $R2_SECRET_ACCESS_KEY
+          endpoint = https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com
+          EOF
+          chmod 600 "$HOME/.config/rclone/rclone.conf"
+
+          SRC="$RUNNER_TEMP/out"
+          if [ "${{ inputs.upload_target }}" = "both" ]; then
+            SRC="$RUNNER_TEMP/r2_out"
+            for h in restore.sh RESTORE.md SHA256SUMS.txt ORIGINAL_SHA256.txt; do
+              cp "$RUNNER_TEMP/out/$h" "$SRC/$h"
+            done
+          fi
+
+          PREFIX="${R2_PREFIX_IN:-compressed}"
+          PREFIX="${PREFIX%/}/compress-$(date -u +%Y%m%d-%H%M%S)-${GITHUB_RUN_NUMBER}"
+          BASE="${R2_PUBLIC_BASE_URL%/}"
+          : > "$RUNNER_TEMP/r2_urls.txt"
+          for f in "$SRC"/*; do
+            [ -f "$f" ] || continue
+            key="$PREFIX/$(basename "$f")"
+            rclone copyto "$f" "R2:$R2_BUCKET/$key" \
+              --transfers 4 --multi-thread-streams 8 --s3-chunk-size 64M
+            echo "$BASE/$key" >> "$RUNNER_TEMP/r2_urls.txt"
+          done
+          URLS=$(jq -R . "$RUNNER_TEMP/r2_urls.txt" | jq -s -c .)
+          echo "urls=$URLS" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release & links
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORMAT: ${{ inputs.format }}
+          SOURCES: ${{ inputs.sources }}
+          TAG_INPUT: ${{ inputs.release_tag }}
+          THREADS_IN: ${{ inputs.threads }}
+          TARGET: ${{ inputs.upload_target }}
+          R2_URLS: ${{ steps.r2.outputs.urls }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          TAG=$(printf '%s' "${TAG_INPUT:-compress-$(date -u +%Y%m%d-%H%M%S)-${GITHUB_RUN_NUMBER}}" | tr -cs 'A-Za-z0-9._-' '-')
+          TITLE="Max Compress - $TAG ($FORMAT)"
+
+          if [ "$TARGET" = "r2" ]; then
+            ASSETS=()
+            for h in restore.sh RESTORE.md SHA256SUMS.txt ORIGINAL_SHA256.txt; do
+              [ -f "$OUT/$h" ] && ASSETS+=("$h")
+            done
+          else
+            mapfile -t ASSETS < <(cd "$OUT" && find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          fi
+
+          RELEASE_URLS='[]'
+          {
+            echo "## Max Compress"
+            echo
+            echo "- format: \`$FORMAT\`"
+            echo "- xz threads: \`$THREADS_IN\`"
+            echo "- original: $(numfmt --to=iec "${ORIGINAL:-0}")"
+            echo "- compressed: $(numfmt --to=iec "${COMPRESSED:-0}")"
+            echo
+            echo "### sources"
+            printf '%s\n' "$SOURCES" | sed 's/^/- /'
+            echo
+            if [ -n "$R2_URLS" ]; then
+              echo "### R2 download"
+              printf '%s\n' "$R2_URLS" | jq -r '.[]' | sed 's/^/- /'
+              echo
+            fi
+            if [ "$TARGET" != "r2" ]; then
+              echo "### GitHub Releases download"
+              for a in "${ASSETS[@]}"; do
+                echo "- [$a](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$a)"
+              done
+              echo
+            fi
+            echo "شغّل \`bash restore.sh\` لفك الضغط والتحقق."
+          } > "$RUNNER_TEMP/notes.md"
+
+          if [ "${#ASSETS[@]}" -gt 0 ]; then
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            else
+              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --repo "$GITHUB_REPOSITORY"
+            fi
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --repo "$GITHUB_REPOSITORY"
+            RELEASE_URLS=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '[.assets[].browser_download_url]')
+          else
+            gh release create "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --repo "$GITHUB_REPOSITORY"
+          fi
+
+          RELEASE_URL="https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          COMBINED=$(jq -n --argjson a "$RELEASE_URLS" --argjson b "${R2_URLS:-[]}" '$a + $b')
+          echo "urls=$COMBINED" >> "$GITHUB_OUTPUT"
+          echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
+          {
+            echo "## ✅ تم الضغط والرفع"
+            echo
+            echo "**ريليز (الملخص):** [$TAG]($RELEASE_URL)"
+            echo
+            echo "**روابط التحميل:**"
+            printf '%s\n' "$COMBINED" | jq -r '.[]' | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"

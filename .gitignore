@@ -1,0 +1,5 @@
+work/
+*.tmp
+.playground/
+__pycache__/
+*.pyc
