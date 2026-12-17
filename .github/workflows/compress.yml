@@ -1,14 +1,14 @@
-name: Max Compress -> Release / R2
+name: PackDrop - Max Compress
 
 on:
   workflow_dispatch:
     inputs:
       sources:
-        description: "لينك/لينكات، واحد في كل سطر (ملف، مجلد listing، أو ريبو GitHub)"
+        description: "One or more links, one per line (file, directory listing, or GitHub repo)"
         required: true
         type: string
       format:
-        description: "صيغة الضغط"
+        description: "Compression format"
         required: true
         default: xz
         type: choice
@@ -20,7 +20,7 @@ on:
           - gz
           - bz2
       upload_target:
-        description: "مكان الرفع: releases (2GiB/ملف) | r2 (لا تقسيم) | both"
+        description: "Destination: releases (2 GiB/asset) | r2 (no split) | both"
         required: true
         default: releases
         type: choice
@@ -29,35 +29,35 @@ on:
           - r2
           - both
       archive_name:
-        description: "اسم الأرشيف الناتج (اختياري)"
+        description: "Output archive name (optional)"
         required: false
         type: string
       release_tag:
-        description: "تاج الريليز (اختياري - افتراضياً تلقائي)"
+        description: "Release tag (optional, generated automatically by default)"
         required: false
         type: string
       split_mb:
-        description: "أقصى حجم للملف قبل التقسيم بـ MiB (لازم يقل عن 2048)"
+        description: "Split threshold in MiB (must be below 2048)"
         required: false
         default: "1900"
         type: string
       r2_prefix:
-        description: "مجلد الوجهة داخل R2 (اختياري)"
+        description: "Destination folder inside the R2 bucket (optional)"
         required: false
         default: "compressed"
         type: string
       crawl_depth:
-        description: "عمق الزحف داخل مجلد الـ listing"
+        description: "How deep to crawl a directory listing"
         required: false
         default: "1"
         type: string
       threads:
-        description: "خيوط xz: 1 = أعلى ضغط، 0 = أسرع (ضغط أقل شوية)"
+        description: "xz threads: 1 = best ratio, 0 = faster with a slightly worse ratio"
         required: false
         default: "1"
         type: string
       extract_archives:
-        description: "فك الأرشيفات النزّلة قبل إعادة ضغطها (لأقصى ضغط)"
+        description: "Unpack downloaded archives before recompressing them"
         required: false
         default: false
         type: boolean
@@ -66,7 +66,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: compress-${{ github.ref }}
+  group: packdrop-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -105,7 +105,7 @@ jobs:
             --token "$GH_TOKEN" \
             --max-depth "$CRAWL_DEPTH"
 
-      - name: Optionally extract archives
+      - name: Optionally unpack archives
         if: ${{ inputs.extract_archives }}
         run: python3 scripts/extract_archives.py "$RUNNER_TEMP/payload"
 
@@ -130,7 +130,7 @@ jobs:
           OUT="$RUNNER_TEMP/out"
           R2DIR="$RUNNER_TEMP/r2_out"
 
-          # Manifest + checksum of the ORIGINAL unsplit archives.
+          # Manifest and checksum of the original, unsplit archives.
           find "$OUT" -maxdepth 1 -type f ! -name '.*' -printf '%f\n' | sort > "$RUNNER_TEMP/archives.txt"
           ( cd "$OUT" && while read -r n; do sha256sum "$n"; done < "$RUNNER_TEMP/archives.txt" ) > "$OUT/ORIGINAL_SHA256.txt"
 
@@ -144,7 +144,7 @@ jobs:
           if [ "$MB" -lt 1 ] || [ "$MB" -gt 2000 ]; then MB=1990; fi
           LIMIT=$(( MB * 1024 * 1024 ))
           SPLIT_ANY=0
-          # R2 supports ~5 TiB objects -> never split when target is r2 only.
+          # R2 supports ~5 TiB objects, so never split when targeting R2 only.
           if [ "$TARGET" != "r2" ]; then
             for f in "$OUT"/*; do
               [ -f "$f" ] || continue
@@ -162,25 +162,25 @@ jobs:
           chmod +x "$OUT/restore.sh"
           cd "$OUT"
           {
-            echo "# استعادة الملفات"
+            echo "# Restoring your files"
             echo
-            echo "الطريقة الأسهل: نزّل كل الملفات في نفس المجلد ثم شغّل:"
+            echo "Easiest way: download all files into one folder, then run:"
             echo
             echo '```bash'
             echo 'bash restore.sh'
             echo '```'
             echo
-            echo "السكربت بيجمع الأجزاء (لو موجودة)، يتحقق من SHA256، ثم يفك الضغط تلقائياً."
+            echo "The script joins any parts, checks the SHA256 sums, and extracts everything automatically."
             echo
-            echo "## أوامر يدوية"
+            echo "## Manual commands"
             if [ "$SPLIT_ANY" -eq 1 ]; then
-              echo "1. اجمع الأجزاء:"
+              echo "1. Join the parts:"
               while read -r n; do echo "   \`cat ${n}.part.* > ${n}\`"; done < "$RUNNER_TEMP/archives.txt"
-              echo "2. تحقق: \`sha256sum -c ORIGINAL_SHA256.txt\`"
-              echo "3. فك الضغط:"
+              echo "2. Verify: \`sha256sum -c ORIGINAL_SHA256.txt\`"
+              echo "3. Extract:"
             else
-              echo "1. تحقق: \`sha256sum -c ORIGINAL_SHA256.txt\`"
-              echo "2. فك الضغط:"
+              echo "1. Verify: \`sha256sum -c ORIGINAL_SHA256.txt\`"
+              echo "2. Extract:"
             fi
             while read -r n; do
               case "$n" in
@@ -196,7 +196,7 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           ls -lh "$OUT"
 
-      - name: Upload to Cloudflare R2 (no split needed)
+      - name: Upload to Cloudflare R2 (no splitting needed)
         id: r2
         if: ${{ inputs.upload_target != 'releases' }}
         env:
@@ -248,7 +248,7 @@ jobs:
           URLS=$(jq -R . "$RUNNER_TEMP/r2_urls.txt" | jq -s -c .)
           echo "urls=$URLS" >> "$GITHUB_OUTPUT"
 
-      - name: Publish release & links
+      - name: Publish release and links
         id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -262,7 +262,7 @@ jobs:
           set -euo pipefail
           OUT="$RUNNER_TEMP/out"
           TAG=$(printf '%s' "${TAG_INPUT:-compress-$(date -u +%Y%m%d-%H%M%S)-${GITHUB_RUN_NUMBER}}" | tr -cs 'A-Za-z0-9._-' '-')
-          TITLE="Max Compress - $TAG ($FORMAT)"
+          TITLE="PackDrop - $TAG ($FORMAT)"
 
           if [ "$TARGET" = "r2" ]; then
             ASSETS=()
@@ -276,29 +276,29 @@ jobs:
 
           RELEASE_URLS='[]'
           {
-            echo "## Max Compress"
+            echo "## PackDrop"
             echo
             echo "- format: \`$FORMAT\`"
             echo "- xz threads: \`$THREADS_IN\`"
             echo "- original: $(numfmt --to=iec "${ORIGINAL:-0}")"
             echo "- compressed: $(numfmt --to=iec "${COMPRESSED:-0}")"
             echo
-            echo "### sources"
+            echo "### Sources"
             printf '%s\n' "$SOURCES" | sed 's/^/- /'
             echo
             if [ -n "$R2_URLS" ]; then
-              echo "### R2 download"
+              echo "### R2 downloads"
               printf '%s\n' "$R2_URLS" | jq -r '.[]' | sed 's/^/- /'
               echo
             fi
             if [ "$TARGET" != "r2" ]; then
-              echo "### GitHub Releases download"
+              echo "### GitHub Releases downloads"
               for a in "${ASSETS[@]}"; do
                 echo "- [$a](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$a)"
               done
               echo
             fi
-            echo "شغّل \`bash restore.sh\` لفك الضغط والتحقق."
+            echo "Run \`bash restore.sh\` to verify and extract the archive."
           } > "$RUNNER_TEMP/notes.md"
 
           if [ "${#ASSETS[@]}" -gt 0 ]; then
@@ -318,10 +318,10 @@ jobs:
           echo "urls=$COMBINED" >> "$GITHUB_OUTPUT"
           echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
           {
-            echo "## ✅ تم الضغط والرفع"
+            echo "## PackDrop complete"
             echo
-            echo "**ريليز (الملخص):** [$TAG]($RELEASE_URL)"
+            echo "**Release page:** [$TAG]($RELEASE_URL)"
             echo
-            echo "**روابط التحميل:**"
+            echo "**Download links:**"
             printf '%s\n' "$COMBINED" | jq -r '.[]' | sed 's/^/- /'
           } >> "$GITHUB_STEP_SUMMARY"

@@ -1,104 +1,127 @@
-# Max Compress → Release / R2
+# PackDrop
 
-GitHub Action بسيط: **تديله لينك (أو أكتر) → يحمّل → يضغط بأقصى إعداد → يرفع → يديلك لينك تحميل**.
+A GitHub Action that takes a link, downloads it, compresses it at the **maximum possible ratio**, uploads the result, and hands you a download link.
 
-## الفكرة
+## How it works
 
-- مدخلات ذكية: ملف واحد، مجلد listings، ريبو GitHub، أو قائمة URLs (بـ `@`).
-- صيغ الضغط: `xz` (الافتراضي، `-9e` Extreme)، `7z` (LZMA2 Ultra)، `zstd` (`-22 --ultra`)، `zip`, `gz`, `bz2`.
-- مكان الرفع:
-  - **GitHub Releases** — لينك عام دائم، **حد 2GiB للملف الواحد**. أي أرشيف أكبر يتقسم تلقائياً.
-  - **Cloudflare R2** — حد **~5 TiB للملف**، ** بدون أي تقسيم**، بدون رسوم تحميل (egress). محتاج Secrets.
-  - `both` — الأرشيف الأصلي يترفع على R2 من غير تقسيم، والنسخة المقسّمة تترفع على Releases.
+- **Smart inputs:** a single file, a directory listing, a GitHub repository, or a list of URLs (prefix a URL with `@`).
+- **Formats:** `xz` (default, `-9e` extreme), `7z` (LZMA2 Ultra), `zstd` (`-22 --ultra`), `zip`, `gz`, `bz2`.
+- **Destinations:**
+  - **GitHub Releases** — permanent public links, **2 GiB per asset**. Anything larger is split automatically.
+  - **Cloudflare R2** — up to **~5 TiB per object**, **no splitting**, no egress fees. Requires secrets.
+  - `both` — the unsplit archive goes to R2, the split copy goes to Releases.
 
-## هل التقسيم بيضر الملف؟
+## Does splitting damage the file?
 
-**لا.** `split` بيقسّم البايتات بس؛ `cat part.* > file` بيرجّع **نفس البايتات بالضبط** ونفس الـ SHA256. مفيش فقد بيانات ولا تغيير في المحتوى. بس لازم التجميع يحصل **قبل** فك الضغط — و`restore.sh` بيعمل ده أوتوماتيك. ومع R2 أصلاً مفيش تقسيم.
+**No.** `split` only cuts bytes; `cat part.* > file` restores the **exact same bytes** and the same SHA256. Nothing is lost or altered — the parts just need to be joined *before* decompression. `restore.sh` does this automatically. With the `r2` target there is no splitting at all.
 
-## الاستخدام
+## Usage
 
-### 1) من واجهة GitHub
-`Actions` → `Max Compress → Release / R2` → **Run workflow** → املأ `sources` واختار الصيغة والمكان.
+### From the GitHub UI
+`Actions` → `PackDrop - Max Compress` → **Run workflow** → fill in `sources` and pick the format and destination.
 
-### 2) من الـ CLI (أسرع)
+### From the CLI
 ```bash
 gh workflow run compress.yml \
   -f sources='https://example.com/bigfile.img' \
   -f format=xz \
   -f upload_target=releases
 
-# شوف النتيجة والروابط
-gh run watch
+gh run watch          # download links appear in the run summary
 ```
-أو لمجلد listing / أكتر من لينك:
+
+Multiple sources / a directory listing:
 ```bash
 gh workflow run compress.yml \
   -f sources=$'https://example.com/folder/\nhttps://example.com/other/file.zip' \
   -f format=7z \
   -f crawl_depth=1
 ```
-أو قائمة URLs جوه ملف:text
+
+A list of URLs stored in a remote text file:
 ```bash
 gh workflow run compress.yml -f sources='@https://example.com/urls.txt' -f format=zstd
 ```
 
-## الإدخالات
+A whole GitHub repository:
+```bash
+gh workflow run compress.yml \
+  -f sources='https://github.com/owner/repo/tree/main' \
+  -f format=xz
+```
 
-| الإدخال | الافتراضي | الشرح |
+## Inputs
+
+| Input | Default | Description |
 |---|---|---|
-| `sources` | مطلوب | لينك في كل سطر. `#` للتعليق، `@URL` لقائمة URLs، رابط `github.com/o/r/tree/...` لريبو كامل |
+| `sources` | required | One link per line. `#` for comments, `@URL` for a URL list, `github.com/o/r/tree/...` for a full repo |
 | `format` | `xz` | `xz` / `7z` / `zstd` / `zip` / `gz` / `bz2` |
 | `upload_target` | `releases` | `releases` / `r2` / `both` |
-| `archive_name` | تلقائي | اسم الأرشيف الناتج |
-| `release_tag` | تلقائي | تاج الريليز (لو موجود هيعمل upload وتحديث) |
-| `split_mb` | `1900` | حد التقسيم لـ Releases (لازم < 2048) |
-| `r2_prefix` | `compressed` | مسار الوجهة داخل الـ bucket |
-| `crawl_depth` | `1` | عمق الزحف داخل مجلد الـ listing |
-| `threads` | `1` | خيوط xz: `1` = أفضل ضغط، `0` = أسرع |
-| `extract_archives` | `false` | فك الأرشيفات النزّلة قبل إعادة الضغط |
+| `archive_name` | auto | Name of the output archive |
+| `release_tag` | auto | Release tag (an existing tag is updated instead of failing) |
+| `split_mb` | `1900` | Split threshold for Releases, in MiB (must be < 2048) |
+| `r2_prefix` | `compressed` | Destination folder inside the R2 bucket |
+| `crawl_depth` | `1` | How deep to crawl a directory listing |
+| `threads` | `1` | xz threads: `1` = best ratio, `0` = faster with a slightly worse ratio |
+| `extract_archives` | `false` | Unpack downloaded archives before recompressing them |
 
-## إعداد Cloudflare R2 (اختياري)
+## Cloudflare R2 setup (optional)
 
-1. اعمل Bucket في Cloudflare R2 → فعّل **Public access** (أو اربط domain خاص).
-2. اعمل **R2 API Token** بصلاحية `Object Read & Write` على الـ bucket.
-3. في الريبو: `Settings` → `Secrets and variables` → `Actions`، ضيف:
+1. Create an R2 bucket and enable **public access** (or connect a custom domain).
+2. Create an **R2 API token** with `Object Read & Write` on that bucket.
+3. In your repository, go to `Settings` → `Secrets and variables` → `Actions` and add:
 
-| Secret | القيمة |
+| Secret | Value |
 |---|---|
-| `R2_ACCOUNT_ID` | Account ID من R2 overview |
-| `R2_ACCESS_KEY_ID` | Token Access Key |
-| `R2_SECRET_ACCESS_KEY` | Token Secret Key |
-| `R2_BUCKET` | اسم الـ bucket |
-| `R2_PUBLIC_BASE_URL` | رابط الـ bucket العام، مثال: `https://files.example.com` أو رابط `r2.dev` |
+| `R2_ACCOUNT_ID` | Account ID from the R2 overview page |
+| `R2_ACCESS_KEY_ID` | Token Access Key ID |
+| `R2_SECRET_ACCESS_KEY` | Token Secret Access Key |
+| `R2_BUCKET` | Bucket name |
+| `R2_PUBLIC_BASE_URL` | Public bucket URL, e.g. `https://files.example.com` or the `r2.dev` URL |
 
-بعدها اختار `upload_target: r2` (من غير تقسيم) أو `both`.
+Then choose `upload_target: r2` (no splitting) or `both`.
 
-## الاستعادة
+## Restoring a file
 
-كل ريليز فيه `restore.sh` و`RESTORE.md` وملفات الـ checksum:
+Every release contains `restore.sh`, `RESTORE.md`, and the checksum files:
 
 ```bash
-# نزّل كل الملفات في مجلد واحد ثم:
-sudo apt install xz-utils zstd p7zip-full unzip   # لو مش متثبتة
+# Download all files into one folder, then:
+sudo apt install xz-utils zstd p7zip-full unzip   # if not already installed
 bash restore.sh
 ```
 
-السكربت بيعمل: تجميع الأجزاء → `sha256sum -c` → فك الضغط في مجلد `*_restored/`.
+The script joins any parts, runs `sha256sum -c`, and extracts into `*_restored/` folders.
 
-## حدود مهمة
+## Limits
 
-- **Releases:** 2GiB للملف الواحد، 1000 ملف للريليز، بدون حد إجمالي.
-- **R2:** حتى ~5 TiB للملف (multipart)، 10GB storage مجاني/شهر، تحميل مجاني.
-- **الـ runner:** قرص ~14GB و RAM ~7GB، job حتى 6 ساعات.أي أرشيف أكبر من القرص مش هيشتغل — استخدم R2 مع ملفات أصغر أو قسّم المصدر بنفسك.
-- البيانات اللي أصلاً مضغوطة (zip/mp4/png/apk) مش هتصغر كتير. الأرشيفات اللي فيها مساحات فاضية/أصفار هي اللي بتستفيد أقصى ضغط.
-- الريليز عام: أي حد عنده اللينك يقدر يحمّل. لو البيانات حساسة اعمل الريبو private أو استخدم R2 مع domain محمي.
+- **Releases:** 2 GiB per asset, 1,000 assets per release, no total size or bandwidth limit.
+- **R2:** up to ~5 TiB per object via multipart, 10 GB/month free storage, free downloads.
+- **Runner:** ~14 GB disk, ~7 GB RAM, 6-hour job limit. An archive larger than the disk cannot be produced on a single runner; use R2 with smaller sources or split the input yourself.
+- Already-compressed data (zip/mp4/png/apk) will not shrink much. Files with padding or long zero runs benefit the most.
+- Release assets on a public repository are public: anyone with the link can download. For sensitive data, use the private edition or R2 with a protected domain.
 
-## ملفات المشروع
+## The two editions
+
+| Edition | Repository | Purpose |
+|---|---|---|
+| Public | [`PackDrop`](https://github.com/omarheshambadr/packdrop) | Fork it, share it, adapt it |
+| Private | `packdrop-private` | Your own private working copy |
+
+Both contain the same code. To keep them in sync:
+
+```bash
+git remote -v                       # origin = public, private = private copy
+git push origin main
+git push private main
+```
+
+## Project layout
 
 ```
-.github/workflows/compress.yml   # الـ workflow
-scripts/fetch_sources.py          # تحميل ذكي للمدخلات
-scripts/extract_archives.py       # فك اختياري قبل إعادة الضغط
-scripts/compress.sh               # أوامر الضغط بأقصى إعداد
-scripts/restore.sh                # تجميع + تحقق + فك ضغط
+.github/workflows/compress.yml   # the workflow
+scripts/fetch_sources.py          # smart source fetching
+scripts/extract_archives.py       # optional pre-compression unpacking
+scripts/compress.sh               # maximum-ratio compression commands
+scripts/restore.sh                # join + verify + extract
 ```

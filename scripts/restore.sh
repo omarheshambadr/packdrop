@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# استعادة أرشيف ضغطه الـ workflow: تجميع الأجزاء + تحقق SHA256 + فك الضغط.
-# الاستخدام: bash restore.sh [مجلد يحتوي الملفات]  (الافتراضي: المجلد الحالي)
+# Restore an archive produced by PackDrop: join parts, verify SHA256, decompress.
+# Usage: bash restore.sh [folder containing the files]  (default: current folder)
 set -euo pipefail
 
 DIR="${1:-.}"
 cd "$DIR"
 
-echo "==> [1/4] تجميع الأجزاء (إن وُجدت)"
+echo "==> [1/4] Joining parts (if any)"
 shopt -s nullglob
 declare -A SEEN=()
 for part in *.part.*; do
@@ -18,7 +18,7 @@ for part in *.part.*; do
   fi
 done
 
-echo "==> [2/4] التحقق من SHA256"
+echo "==> [2/4] Verifying SHA256 checksums"
 if [ -f SHA256SUMS.txt ]; then
   sha256sum -c SHA256SUMS.txt
 fi
@@ -26,7 +26,7 @@ if [ -f ORIGINAL_SHA256.txt ]; then
   sha256sum -c ORIGINAL_SHA256.txt
 fi
 
-echo "==> [3/4] فك الضغط"
+echo "==> [3/4] Decompressing"
 FOUND=0
 for f in *; do
   [ -f "$f" ] || continue
@@ -49,9 +49,9 @@ for f in *; do
 done
 
 if [ "$FOUND" -eq 0 ]; then
-  echo "  لا توجد أرشيفات لفكها في هذا المجلد." >&2
+  echo "  No archives to extract in this folder." >&2
   exit 1
 fi
 
-echo "==> [4/4] تم ✅"
-echo "الملفات المستخرجة داخل: ./*_restored/"
+echo "==> [4/4] Done"
+echo "Extracted files are in: ./*_restored/"
