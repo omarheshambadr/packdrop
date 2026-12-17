@@ -308,13 +308,13 @@ jobs:
               gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --repo "$GITHUB_REPOSITORY"
             fi
             gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --repo "$GITHUB_REPOSITORY"
-            RELEASE_URLS=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '[.assets[].browser_download_url]')
+            RELEASE_URLS=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '[.assets[].browser_download_url]' | jq -c .)
           else
             gh release create "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --repo "$GITHUB_REPOSITORY"
           fi
 
           RELEASE_URL="https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
-          COMBINED=$(jq -n --argjson a "$RELEASE_URLS" --argjson b "${R2_URLS:-[]}" '$a + $b')
+          COMBINED=$(jq -cn --argjson a "$RELEASE_URLS" --argjson b "${R2_URLS:-[]}" '$a + $b')
           echo "urls=$COMBINED" >> "$GITHUB_OUTPUT"
           echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
           {
