@@ -140,8 +140,9 @@ jobs:
             while read -r n; do cp "$OUT/$n" "$R2DIR/$n"; done < "$RUNNER_TEMP/archives.txt"
           fi
 
-          LIMIT=$(( ${SPLIT_MB%.*} * 1024 * 1024 ))
-          if [ "$LIMIT" -lt 1 ] || [ "$LIMIT" -gt 2000 ]; then LIMIT=1990; fi
+          MB=${SPLIT_MB%.*}
+          if [ "$MB" -lt 1 ] || [ "$MB" -gt 2000 ]; then MB=1990; fi
+          LIMIT=$(( MB * 1024 * 1024 ))
           SPLIT_ANY=0
           # R2 supports ~5 TiB objects -> never split when target is r2 only.
           if [ "$TARGET" != "r2" ]; then
@@ -271,6 +272,7 @@ jobs:
           else
             mapfile -t ASSETS < <(cd "$OUT" && find . -maxdepth 1 -type f -printf '%f\n' | sort)
           fi
+          cd "$OUT"
 
           RELEASE_URLS='[]'
           {
