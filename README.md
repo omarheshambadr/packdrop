@@ -5,6 +5,7 @@ A GitHub Action that takes a link, downloads it, compresses it at the **maximum 
 ## How it works
 
 - **Smart inputs:** a single file, a directory listing, a GitHub repository, or a list of URLs (prefix a URL with `@`).
+- **Smart recompression:** detects archives that are not compressed at their best ratio, unpacks them, deletes the original immediately, and recompresses at maximum settings.
 - **Formats:** `xz` (default, `-9e` extreme), `7z` (LZMA2 Ultra), `zstd` (`-22 --ultra`), `zip`, `gz`, `bz2`.
 - **Destinations:**
   - **GitHub Releases** — permanent public links, **2 GiB per asset**. Anything larger is split automatically.
@@ -66,15 +67,43 @@ gh workflow run compress.yml \
 | `extract_archives` | `false` | Unpack **all** downloaded archives before recompressing them |
 | `smart_recompress` | `true` | Detect archives that are not near-max compression, unpack them, delete the original immediately, then recompress at maximum ratio |
 
-## Smart recompression
+## Feature: Smart recompression
 
-With `smart_recompress: true` (default), PackDrop checks every downloaded archive before the final compression pass:
+Enabled by `smart_recompress: true` (default). PackDrop does not assume an archive is already well compressed — it checks, then acts.
 
-- It samples a small part of the file and compares its compression ratio with `xz -9e` (extreme).
-- If the archive is meaningfully improvable (e.g. a `zip -1`, a STORED zip, a weak `Deflate`/`Copy` 7z, or a low-level gzip/bzip2), it is unpacked and **the original is deleted immediately** to save disk. The extracted files then go through the normal maximum-ratio compression.
-- If the archive is already near the best achievable ratio (e.g. an `xz -9e` stream or a 7z LZMA2 archive), it is left untouched — no wasted unpack/repack.
+### How the check works
 
-The detection log in the workflow run shows the verdict and measured ratios for each file. Set `smart_recompress: false` to skip this check entirely.
+1. It detects the archive type from its magic bytes (`zip`, `gzip`, `bzip2`, `xz`, `7z`, `rar`, `tar`).
+2. It decompresses a small sample (4 MiB) and compares the archive's real ratio with what `xz -9e` (extreme preset) would achieve on the same data.
+3. A file is marked **IMPROVABLE** only if the new ratio is at least 2% better. Otherwise it is marked **already near max** and left alone.
+
+### What it considers improvable
+
+| Input | Verdict |
+|---|---|
+| zip with `STORED` (no compression) entries | IMPROVABLE |
+| `zip -1` / low-level Deflate | IMPROVABLE |
+| `gzip -1`, low-level bzip2 | IMPROVABLE |
+| `xz -1` or other weak xz preset | IMPROVABLE |
+| 7z with `Copy` / `Deflate` methods | IMPROVABLE |
+| `xz -9e` or 7z LZMA2 already | already near max — skipped |
+
+### What happens next
+
+- Improvable archives are unpacked, and **the original is deleted immediately after a successful extraction** so it does not consume disk alongside the extracted files. The extracted data then goes through the normal maximum-ratio compression (`xz -9e`, `7z`, `zstd`, etc.).
+- Already-max archives are included as-is in the final archive. No time is wasted unpacking and repacking them.
+- **Safety:** if extraction fails for any reason, the original file is kept and the failure is logged. The original is only removed after extraction succeeds.
+
+### Example log
+
+```text
+[xz] strong.xz: already near max (original ratio ~0.092, xz -9e ~0.092)
+[xz] weak.xz: IMPROVABLE (original ratio ~0.152, xz -9e ~0.092)
+[zip] weak.zip: IMPROVABLE (contains STORED (uncompressed) entries)
+Detected 2 file(s) to unpack and recompress.
+```
+
+Set `smart_recompress: false` to skip the detection entirely and keep the previous behavior.
 
 ## Cloudflare R2 setup (optional)
 
@@ -132,7 +161,8 @@ git push private main
 ```
 .github/workflows/compress.yml   # the workflow
 scripts/fetch_sources.py          # smart source fetching
-scripts/extract_archives.py       # optional pre-compression unpacking
+scripts/smart_recompress.py       # detect weakly compressed archives
+scripts/extract_archives.py       # unpacking (original removed after success)
 scripts/compress.sh               # maximum-ratio compression commands
 scripts/restore.sh                # join + verify + extract
 ```
