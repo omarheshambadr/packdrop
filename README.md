@@ -63,7 +63,18 @@ gh workflow run compress.yml \
 | `r2_prefix` | `compressed` | Destination folder inside the R2 bucket |
 | `crawl_depth` | `1` | How deep to crawl a directory listing |
 | `threads` | `1` | xz threads: `1` = best ratio, `0` = faster with a slightly worse ratio |
-| `extract_archives` | `false` | Unpack downloaded archives before recompressing them |
+| `extract_archives` | `false` | Unpack **all** downloaded archives before recompressing them |
+| `smart_recompress` | `true` | Detect archives that are not near-max compression, unpack them, delete the original immediately, then recompress at maximum ratio |
+
+## Smart recompression
+
+With `smart_recompress: true` (default), PackDrop checks every downloaded archive before the final compression pass:
+
+- It samples a small part of the file and compares its compression ratio with `xz -9e` (extreme).
+- If the archive is meaningfully improvable (e.g. a `zip -1`, a STORED zip, a weak `Deflate`/`Copy` 7z, or a low-level gzip/bzip2), it is unpacked and **the original is deleted immediately** to save disk. The extracted files then go through the normal maximum-ratio compression.
+- If the archive is already near the best achievable ratio (e.g. an `xz -9e` stream or a 7z LZMA2 archive), it is left untouched — no wasted unpack/repack.
+
+The detection log in the workflow run shows the verdict and measured ratios for each file. Set `smart_recompress: false` to skip this check entirely.
 
 ## Cloudflare R2 setup (optional)
 

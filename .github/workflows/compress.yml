@@ -57,9 +57,14 @@ on:
         default: "1"
         type: string
       extract_archives:
-        description: "Unpack downloaded archives before recompressing them"
+        description: "Unpack all downloaded archives before recompressing them"
         required: false
         default: false
+        type: boolean
+      smart_recompress:
+        description: "Detect weakly compressed archives, unpack them, and delete the original immediately"
+        required: false
+        default: true
         type: boolean
 
 permissions:
@@ -105,7 +110,27 @@ jobs:
             --token "$GH_TOKEN" \
             --max-depth "$CRAWL_DEPTH"
 
-      - name: Optionally unpack archives
+      - name: Detect weakly compressed archives
+        if: ${{ inputs.smart_recompress }}
+        env:
+          TARGET_FORMAT: ${{ inputs.format }}
+        run: |
+          python3 scripts/smart_recompress.py \
+            --payload "$RUNNER_TEMP/payload" \
+            --format "$TARGET_FORMAT" \
+            --out "$RUNNER_TEMP/recompress_list.txt"
+
+      - name: Unpack improvable archives (original deleted immediately)
+        if: ${{ inputs.smart_recompress }}
+        run: |
+          if [ -s "$RUNNER_TEMP/recompress_list.txt" ]; then
+            python3 scripts/extract_archives.py "$RUNNER_TEMP/payload" \
+              --only "$RUNNER_TEMP/recompress_list.txt"
+          else
+            echo "No archive can be compressed better; originals kept as-is."
+          fi
+
+      - name: Optionally unpack all archives
         if: ${{ inputs.extract_archives }}
         run: python3 scripts/extract_archives.py "$RUNNER_TEMP/payload"
 

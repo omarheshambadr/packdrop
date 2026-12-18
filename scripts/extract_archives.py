@@ -73,10 +73,12 @@ def decompress_single(path: str, dest: str, name: str) -> None:
         shutil.copyfileobj(src, dst)
 
 
-def main(payload: str) -> None:
+def main(payload: str, only: set[str] | None = None) -> None:
     for name in sorted(os.listdir(payload)):
         path = os.path.join(payload, name)
         if not os.path.isfile(path) or not ARCHIVE_RE.search(name):
+            continue
+        if only is not None and os.path.abspath(path) not in only:
             continue
 
         label = STRIP_RE.sub("", name) or "archive"
@@ -101,7 +103,17 @@ def main(payload: str) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print("usage: extract_archives.py <payload-dir>", file=sys.stderr)
-        sys.exit(1)
-    main(sys.argv[1])
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("payload", help="directory containing downloaded archives")
+    ap.add_argument(
+        "--only",
+        help="file listing absolute paths of archives to extract (others are skipped)",
+    )
+    args = ap.parse_args()
+    only = None
+    if args.only:
+        with open(args.only, "r", encoding="utf-8") as fh:
+            only = {line.strip() for line in fh if line.strip()}
+    main(args.payload, only)
